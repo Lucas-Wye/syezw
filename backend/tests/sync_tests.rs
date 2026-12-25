@@ -4,8 +4,8 @@ use sqlx::sqlite::SqlitePoolOptions;
 use std::time::{SystemTime, UNIX_EPOCH};
 use syezw_sync_backend::db::EnvConfig;
 use syezw_sync_backend::models::{
-    DiaryImageSyncItem, DiarySyncItem, EncryptedBlob, PeriodSyncItem, ProductSyncItem,
-    SyncDownloadEnvelope, SyncDownloadRequest, SyncUploadRequest, TodoSyncItem,
+    DiarySyncItem, EncryptedBlob, PeriodSyncItem, ProductSyncItem, SyncDownloadEnvelope,
+    SyncDownloadRequest, SyncUploadRequest, TodoSyncItem,
 };
 
 async fn test_pool() -> sqlx::SqlitePool {
@@ -90,16 +90,7 @@ async fn upload_then_download_round_trip() {
                 data: "data".to_string(),
             },
         }],
-        images: vec![DiaryImageSyncItem {
-            file_name: "img.jpg".to_string(),
-            diary_uuid: diary_uuid.clone(),
-            hash: "hash123".to_string(),
-            updated_at: 6,
-            blob: EncryptedBlob {
-                iv: "iv".to_string(),
-                data: "data".to_string(),
-            },
-        }],
+        images: vec![],
         products: vec![ProductSyncItem {
             id: product_id.clone(),
             name: "牛奶".to_string(),
@@ -212,16 +203,7 @@ async fn upload_with_image_hash_dedup_and_fetch() {
         }],
         todos: vec![],
         periods: vec![],
-        images: vec![DiaryImageSyncItem {
-            file_name: "img.jpg".to_string(),
-            diary_uuid: diary_uuid.clone(),
-            hash: "hash123".to_string(),
-            updated_at: 6,
-            blob: EncryptedBlob {
-                iv: "iv".to_string(),
-                data: "data".to_string(),
-            },
-        }],
+        images: vec![],
         products: vec![],
     };
 
@@ -233,53 +215,86 @@ async fn upload_with_image_hash_dedup_and_fetch() {
     let resp = test::call_service(&app, req).await;
     assert!(resp.status().is_success());
 
-    // Upload images (simulate new hash)
+    // Android sends text first, then checks the empty image table.
     let req = test::TestRequest::post()
-        .uri("/images/upload")
-        .insert_header(("X-API-Key", std::env::var("API_KEY").unwrap_or_default()))
-        .set_json(&syezw_sync_backend::models::ImageUploadRequest {
-            images: vec![DiaryImageSyncItem {
-                file_name: "img.jpg".to_string(),
-                diary_uuid: diary_uuid.clone(),
-                hash: "hash123".to_string(),
-                updated_at: 6,
-                blob: EncryptedBlob {
-                    iv: "iv".to_string(),
-                    data: "data".to_string(),
-                },
-            }],
-        })
+        .uri("/images/hashes")
+        .insert_header(("X-API-Key", env_cfg.api_key.clone()))
         .to_request();
-    let resp = test::call_service(&app, req).await;
-    assert!(resp.status().is_success());
+    let hashes: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+    assert_eq!(hashes, serde_json::json!({"offsets":{}}));
 
-    let req = test::TestRequest::post()
-        .uri("/images/refs/upsert")
-        .insert_header(("X-API-Key", std::env::var("API_KEY").unwrap_or_default()))
-        .set_json(&syezw_sync_backend::models::ImageRefsUpsertRequest {
-            refs: vec![syezw_sync_backend::models::DiaryImageRefItem {
-                diary_uuid: diary_uuid.clone(),
-                file_name: "img.jpg".to_string(),
-                hash: "hash123".to_string(),
-                updated_at: 6,
-            }],
-        })
+    let hash = "a".repeat(64);
+    let small = "b".repeat(64);
+    let block = 512 * 1024i64;
+    let size = block + 11;
+    let frame = |h: &str, n: i64, offset: i64| {
+        let mut data = h.as_bytes().to_vec();
+        data.extend(n.to_be_bytes());
+        data.extend(offset.to_be_bytes());
+        data.resize(108 + (n - offset).min(block) as usize, 42);
+        data
+    };
+    let first = frame(&hash, size, 0);
+    let last = frame(&hash, size, block);
+    let other = frame(&small, 7, 0);
+    let post = |path: &'static str| {
+        test::TestRequest::post()
+            .uri(path)
+            .insert_header(("X-API-Key", env_cfg.api_key.clone()))
+    };
+    let upload = |body: Vec<u8>| post("/images/upload").set_payload(body).to_request();
+    let link =
+        || {
+            post("/images/refs/upsert").set_json(serde_json::json!({
+        "refs":[{"diaryUuid": diary_uuid, "fileName":"img.jpg","hash":hash,"updatedAt":6}]
+    })).to_request()
+        };
+    assert_eq!(
+        test::call_service(&app, upload(last.clone()))
+            .await
+            .status(),
+        409
+    );
+    let mut partial = first.clone();
+    partial.extend(&last[..45]);
+    assert_eq!(
+        test::call_service(&app, upload(partial)).await.status(),
+        400
+    );
+    assert_eq!(test::call_service(&app, link()).await.status(), 409);
+    let status: serde_json::Value =
+        test::call_and_read_body_json(&app, post("/images/hashes").to_request()).await;
+    assert_eq!(status["offsets"][&hash], block);
+    let rest = [last.clone(), other.clone()].concat();
+    for _ in 0..2 {
+        assert_eq!(
+            test::call_service(&app, upload(rest.clone()))
+                .await
+                .status(),
+            200
+        );
+    }
+    assert_eq!(test::call_service(&app, link()).await.status(), 200);
+    let refs: serde_json::Value =
+        test::call_and_read_body_json(&app, post("/images/refs").to_request()).await;
+    assert_eq!(refs["refs"][0]["size"], size);
+    let part = serde_json::json!({"hash":hash,"size":size,"offset":0});
+    let fetch = |parts: Vec<serde_json::Value>| post("/images/fetch").set_json(parts).to_request();
+    assert_eq!(
+        test::call_service(&app, fetch(vec![part.clone(); 60]))
+            .await
+            .status(),
+        413
+    );
+    let req = fetch(vec![
+        part,
+        serde_json::json!({"hash":hash,"size":size,"offset":block}),
+        serde_json::json!({"hash":small,"size":7,"offset":0}),
+    ]);
+    let bytes = test::call_and_read_body(&app, req).await;
+    assert_eq!(bytes.as_ref(), [first, last, other].concat());
+    let large = post("/images/upload")
+        .insert_header(("Content-Length", "31457281"))
         .to_request();
-    let resp = test::call_service(&app, req).await;
-    assert!(resp.status().is_success());
-
-    let req = test::TestRequest::post()
-        .uri("/images/fetch")
-        .insert_header(("X-API-Key", std::env::var("API_KEY").unwrap_or_default()))
-        .set_json(&syezw_sync_backend::models::ImageFetchRequest {
-            diary_uuid: diary_uuid,
-            file_name: "img.jpg".to_string(),
-        })
-        .to_request();
-    let resp =
-        test::call_and_read_body_json::<_, _, syezw_sync_backend::models::ImageFetchResponse>(
-            &app, req,
-        )
-        .await;
-    assert_eq!(resp.hash, "hash123");
+    assert_eq!(test::call_service(&app, large).await.status(), 413);
 }

@@ -2309,6 +2309,7 @@ dependencies = [
  "chrono",
  "dotenvy",
  "env_logger",
+ "futures-util",
  "log",
  "md-5",
  "ring",

@@ -34,6 +34,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -48,12 +50,10 @@ import org.syezw.sync.DiaryImageRefItem
 import org.syezw.sync.DiaryImageSyncItem
 import org.syezw.sync.DiaryPayload
 import org.syezw.sync.DiarySyncItem
-import org.syezw.sync.ImageFetchRequest
-import org.syezw.sync.ImageFetchResponse
 import org.syezw.sync.ImageHashListResponse
 import org.syezw.sync.ImageRefsResponse
 import org.syezw.sync.ImageRefsUpsertRequest
-import org.syezw.sync.ImageUploadRequest
+import org.syezw.sync.ImageUploadBody
 import org.syezw.sync.PeriodMeta
 import org.syezw.sync.PeriodPayload
 import org.syezw.sync.PeriodSyncItem
@@ -69,10 +69,14 @@ import org.syezw.sync.SyncUploadRequest
 import org.syezw.sync.SyncUploadResponse
 import org.syezw.sync.TodoPayload
 import org.syezw.sync.TodoSyncItem
+import org.syezw.sync.Transfer
 import org.syezw.sync.decryptFromBlob
 import org.syezw.sync.deriveAesKeyFromPassphrase
 import org.syezw.sync.encryptToBlob
-import org.syezw.sync.sha256Hex
+import org.syezw.sync.imageBatches
+import org.syezw.sync.imageHash
+import org.syezw.sync.receiveImages
+import org.syezw.sync.resumeOffset
 import org.syezw.util.DIARY_IMAGES_FOLDER
 import org.syezw.util.diaryImagesRelativePath
 import org.syezw.util.normalizeDiaryImageName
@@ -84,7 +88,6 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.IOException
 import java.io.InputStreamReader
-import java.io.OutputStream
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
@@ -1197,76 +1200,68 @@ class SettingsViewModel(
         return failedDiaries + failedTodos + failedPeriods == 0
     }
 
+    private val imageDownloadMutex = Mutex()
+
     suspend fun fetchImageFromRemote(
         diaryUuid: String,
         fileName: String,
-    ): Boolean {
-        return withContext(Dispatchers.IO) {
+    ): Boolean =
+        withContext(Dispatchers.IO) {
             try {
-                val apiBaseUrl = remoteApiBaseUrl.first().trim()
-                val apiKey = remoteApiKey.first().trim()
                 val passphrase = aesPassphrase.first()
-                if (apiBaseUrl.isBlank() || passphrase.isBlank() || apiKey.isBlank()) return@withContext false
-                val diaryTitle =
-                    database.diaryDao().getByUuid(diaryUuid)?.content?.take(10) ?: "unknown"
-                val key = deriveAesKeyFromPassphrase(passphrase)
-                val normalizedFileName = normalizeDiaryImageName(fileName)
-                val requestBody =
-                    ImageFetchRequest(diaryUuid = diaryUuid, fileName = normalizedFileName)
-                val json = gson.toJson(requestBody)
-                val request =
-                    Request.Builder()
-                        .url("${apiBaseUrl.trimEnd('/')}/images/fetch")
-                        .addHeader("X-API-Key", apiKey)
-                        .post(json.toRequestBody("application/json".toMediaType()))
-                        .build()
-                val responseBody =
-                    httpClient.newCall(request).execute().use { response ->
-                        if (!response.isSuccessful) {
-                            appendSyncLog(
-                                "image_download",
-                                false,
-                                "下载图片失败: ${response.code} ($diaryTitle/$normalizedFileName)",
-                            )
-                            return@withContext false
-                        }
-                        response.body?.string() ?: return@withContext false
-                    }
-                val response = gson.fromJson(responseBody, ImageFetchResponse::class.java)
-                val bytes = decryptFromBlob(response.blob, key)
-                val mimeType =
-                    when (response.fileName.substringAfterLast('.', "").lowercase()) {
-                        "png" -> "image/png"
-                        "webp" -> "image/webp"
-                        else -> "image/jpeg"
-                    }
-                val values =
-                    ContentValues().apply {
-                        put(MediaStore.Downloads.DISPLAY_NAME, response.fileName)
-                        put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                        put(
-                            MediaStore.Downloads.RELATIVE_PATH,
-                            "${Environment.DIRECTORY_DOWNLOADS}/syezw_diary_images",
-                        )
-                    }
-                val uri =
-                    application.contentResolver.insert(
-                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                        values,
-                    ) ?: return@withContext false
-                application.contentResolver.openOutputStream(uri)?.use { output: OutputStream ->
-                    output.write(bytes)
-                }
-                appendSyncLog(
-                    "image_download",
-                    true,
-                    "下载图片成功: $diaryTitle/${response.fileName}",
-                )
+                val apiKey = remoteApiKey.first().trim()
+                if (passphrase.isBlank() || apiKey.isBlank()) return@withContext false
+                syncImageDownloads(deriveAesKeyFromPassphrase(passphrase), apiKey, diaryUuid, normalizeDiaryImageName(fileName))
                 true
             } catch (e: Exception) {
                 appendSyncLog("image_download", false, "下载图片异常: ${e.message}")
                 false
             }
+        }
+
+    private fun publishImage(
+        file: File,
+        name: String,
+    ) {
+        val destination = resolveDiaryImageFile(name)
+        if (destination.exists()) {
+            // Keep the old image intact until the replacement has been verified and copied.
+            val temp = File.createTempFile("sync-", ".tmp", destination.parentFile)
+            try {
+                file.copyTo(temp, overwrite = true)
+                if (!temp.renameTo(destination)) throw IOException("替换图片失败: $name")
+            } finally {
+                temp.delete()
+            }
+            return
+        }
+        val values =
+            ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(
+                    MediaStore.Downloads.MIME_TYPE,
+                    when (name.substringAfterLast('.').lowercase()) {
+                        "png" -> "image/png"
+                        "webp" -> "image/webp"
+                        else -> "image/jpeg"
+                    },
+                )
+                put(MediaStore.Downloads.RELATIVE_PATH, diaryImagesRelativePath())
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+        val resolver = application.contentResolver
+        val uri =
+            resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IOException("无法创建图片: $name")
+        try {
+            val output = resolver.openOutputStream(uri) ?: throw IOException("无法写入图片: $name")
+            output.use { out -> file.inputStream().use { it.copyTo(out) } }
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            if (resolver.update(uri, values, null, null) != 1) throw IOException("保存图片失败: $name")
+        } catch (e: Exception) {
+            resolver.delete(uri, null, null)
+            throw e
         }
     }
 
@@ -1278,23 +1273,21 @@ class SettingsViewModel(
         val apiBaseUrl = remoteApiBaseUrl.first().trim()
         if (apiBaseUrl.isBlank() || apiKey.isBlank()) return 0
 
+        val hashRequest =
+            Request.Builder()
+                .url("${apiBaseUrl.trimEnd('/')}/images/hashes")
+                .addHeader("X-API-Key", apiKey)
+                .post("{}".toRequestBody("application/json".toMediaType()))
+                .build()
         val hashesResponse =
-            runCatching {
-                val request =
-                    Request.Builder()
-                        .url("${apiBaseUrl.trimEnd('/')}/images/hashes")
-                        .addHeader("X-API-Key", apiKey)
-                        .post("{}".toRequestBody("application/json".toMediaType()))
-                        .build()
-                httpClient.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@runCatching ImageHashListResponse(emptyList())
-                    gson.fromJson(response.body?.string() ?: "", ImageHashListResponse::class.java)
-                }
-            }.getOrDefault(ImageHashListResponse(emptyList()))
+            executeSync { hashRequest }.use { response ->
+                if (!response.isSuccessful) throw IOException("读取图片列表失败: HTTP ${response.code}")
+                gson.fromJson(response.body!!.charStream(), ImageHashListResponse::class.java)
+            }
 
-        val existing = hashesResponse.hashes.toSet()
+        val existing = mutableSetOf<String>()
         val diaryMap = database.diaryDao().getAllEntriesList().associateBy { it.uuid }
-        val imagesToUpload = mutableListOf<DiaryImageSyncItem>()
+        val imagesToUpload = mutableListOf<Transfer>()
         val refsToUpsert = mutableListOf<DiaryImageRefItem>()
 
         for ((uuid, diary) in diaryMap) {
@@ -1304,31 +1297,20 @@ class SettingsViewModel(
                 val fallbackFile = resolveDiaryImageFile(normalizedName)
                 val file =
                     when {
-                        primaryFile.exists() -> primaryFile
-                        fallbackFile.exists() -> fallbackFile
+                        primaryFile.isFile -> primaryFile
+                        fallbackFile.isFile -> fallbackFile
                         else -> null
                     } ?: continue
 
-                val bytes = file.readBytes()
-                val hash = sha256Hex(bytes)
-                refsToUpsert.add(
-                    DiaryImageRefItem(
-                        diaryUuid = uuid,
-                        fileName = normalizedName,
-                        hash = hash,
-                        updatedAt = file.lastModified(),
-                    ),
-                )
-                if (!existing.contains(hash)) {
-                    imagesToUpload.add(
-                        DiaryImageSyncItem(
-                            fileName = normalizedName,
-                            diaryUuid = uuid,
-                            hash = hash,
-                            updatedAt = file.lastModified(),
-                            blob = encryptToBlob(bytes, key),
-                        ),
-                    )
+                val size = file.length()
+                val modified = file.lastModified()
+                if (size <= 0) throw IOException("图片为空: $normalizedName")
+                val hash = imageHash(file)
+                val ref = DiaryImageRefItem(uuid, normalizedName, hash, modified, size)
+                refsToUpsert.add(ref)
+                val offset = hashesResponse.offsets[hash] ?: 0L
+                if (existing.add(hash) && offset != size) {
+                    imagesToUpload.add(Transfer(ref, file, offset))
                 }
             }
         }
@@ -1337,33 +1319,24 @@ class SettingsViewModel(
         val totalImages = imagesToUpload.size
         onProgress(0, totalImages)
 
-        val uploadErrors = mutableListOf<String>()
-
-        // Batch image uploads to avoid huge single requests
-        val imageBatches = chunkBySize(imagesToUpload, maxUploadBatchBytes)
-        for (batch in imageBatches) {
-            val req = ImageUploadRequest(images = batch)
-            val json = gson.toJson(req)
-            val request =
+        for (batch in imageBatches(imagesToUpload)) {
+            executeSync {
                 Request.Builder()
                     .url("${apiBaseUrl.trimEnd('/')}/images/upload")
                     .addHeader("X-API-Key", apiKey)
-                    .post(json.toRequestBody("application/json".toMediaType()))
+                    .post(ImageUploadBody(batch, key))
                     .build()
-            httpClient.newCall(request).execute().use { response ->
+            }.use { response ->
                 if (!response.isSuccessful) {
-                    val errorMsg = "图片上传失败: HTTP ${response.code}"
-                    appendSyncLog("image_upload", false, errorMsg)
-                    uploadErrors.add(errorMsg)
-                } else {
-                    uploadedCount += batch.size
+                    throw IOException("图片上传失败: HTTP ${response.code}")
                 }
             }
+            uploadedCount += batch.count { it.last }
             onProgress(uploadedCount, totalImages)
         }
 
-        if (refsToUpsert.isNotEmpty()) {
-            val req = ImageRefsUpsertRequest(refs = refsToUpsert)
+        for (batch in chunkBySize(refsToUpsert, maxUploadBatchBytes)) {
+            val req = ImageRefsUpsertRequest(refs = batch)
             val json = gson.toJson(req)
             val request =
                 Request.Builder()
@@ -1371,19 +1344,13 @@ class SettingsViewModel(
                     .addHeader("X-API-Key", apiKey)
                     .post(json.toRequestBody("application/json".toMediaType()))
                     .build()
-            httpClient.newCall(request).execute().use { response ->
+            executeSync { request }.use { response ->
                 if (!response.isSuccessful) {
                     val errorMsg = "图片引用更新失败: HTTP ${response.code}"
                     appendSyncLog("image_upload", false, errorMsg)
-                    uploadErrors.add(errorMsg)
+                    throw IOException(errorMsg)
                 }
             }
-        }
-
-        // Throw exception if any image uploads failed
-        if (uploadErrors.isNotEmpty()) {
-            val errorSummary = uploadErrors.joinToString("; ")
-            throw Exception("图片上传失败，数据已部分上传: $errorSummary")
         }
 
         return uploadedCount
@@ -1392,46 +1359,65 @@ class SettingsViewModel(
     private suspend fun syncImageDownloads(
         key: javax.crypto.spec.SecretKeySpec,
         apiKey: String,
+        diaryUuid: String? = null,
+        fileName: String? = null,
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
-    ): Int {
-        val apiBaseUrl = remoteApiBaseUrl.first().trim()
-        if (apiBaseUrl.isBlank() || apiKey.isBlank()) return 0
-        val request =
-            Request.Builder()
-                .url("${apiBaseUrl.trimEnd('/')}/images/refs")
+    ): Int =
+        imageDownloadMutex.withLock {
+            val base = remoteApiBaseUrl.first().trim().trimEnd('/')
+
+            fun request(
+                path: String,
+                body: String,
+            ) = Request.Builder()
+                .url("$base/images/$path")
                 .addHeader("X-API-Key", apiKey)
-                .post("{}".toRequestBody("application/json".toMediaType()))
+                .post(body.toRequestBody("application/json".toMediaType()))
                 .build()
-        val responseBody =
-            httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return 0
-                response.body?.string() ?: return 0
-            }
-        val refs = gson.fromJson(responseBody, ImageRefsResponse::class.java).refs
-        var downloadedCount = 0
-        val total = refs.size
-        var done = 0
-        onProgress(done, total)
-        for (ref in refs) {
-            val path = resolveDiaryImagePath(ref.fileName)
-            val file = File(path)
-            val needsDownload =
-                if (!file.exists()) {
-                    true
-                } else {
-                    val localHash = sha256Hex(file.readBytes())
-                    localHash != ref.hash
+
+            val refs =
+                executeSync { request("refs", "{}") }.use { response ->
+                    if (!response.isSuccessful) throw IOException("读取图片引用失败: HTTP ${response.code}")
+                    gson.fromJson(response.body!!.charStream(), ImageRefsResponse::class.java).refs
+                }.filter { diaryUuid == null || (it.diaryUuid == diaryUuid && it.fileName == fileName) }
+            if (diaryUuid != null && refs.isEmpty()) throw IOException("未找到远程图片: $fileName")
+            val missing =
+                refs.distinctBy { it.fileName }.filter {
+                    require(
+                        it.fileName.isNotBlank() && it.fileName !in listOf(".", "..") &&
+                            normalizeDiaryImageName(it.fileName) == it.fileName,
+                    )
+                    val local = resolveDiaryImageFile(it.fileName)
+                    !local.isFile || local.length() != it.size || imageHash(local) != it.hash
+                }.groupBy { it.hash }
+            val transfers =
+                missing.map { (hash, group) ->
+                    require(hash.matches(Regex("[0-9a-f]{64}")))
+                    val file = File(application.cacheDir, "$hash.part")
+                    Transfer(group.first(), file, resumeOffset(file, group.first().size))
                 }
-            if (needsDownload) {
-                if (fetchImageFromRemote(ref.diaryUuid, ref.fileName)) {
-                    downloadedCount += 1
+            val total = missing.values.sumOf { it.size }
+            var done = 0
+
+            fun publish(transfer: Transfer) {
+                for (ref in missing.getValue(transfer.ref.hash)) {
+                    publishImage(transfer.file, ref.fileName)
+                    done++
                 }
+                transfer.file.delete()
+                onProgress(done, total)
             }
-            done += 1
-            onProgress(done, total)
+            onProgress(0, total)
+            transfers.filter { it.start == it.ref.size }.forEach(::publish)
+            for (batch in imageBatches(transfers)) {
+                executeSync { request("fetch", gson.toJson(batch)) }.use { response ->
+                    if (!response.isSuccessful) throw IOException("下载图片失败: HTTP ${response.code}")
+                    receiveImages(response.body!!.source(), batch, key)
+                }
+                batch.filter { it.last }.forEach { publish(it.transfer) }
+            }
+            done
         }
-        return downloadedCount
-    }
 
     private fun setUploadProgress(
         inProgress: Boolean,
@@ -1483,7 +1469,26 @@ class SettingsViewModel(
         return batches
     }
 
-    private fun sendUploadBatch(
+    // The backend shares a burst of 10 requests across all sync endpoints.
+    private suspend fun executeSync(buildRequest: () -> Request): okhttp3.Response {
+        var retries = 0
+        while (true) {
+            val request = buildRequest()
+            val call = httpClient.newCall(request)
+            // A 30 MiB batch can take several minutes over a slow mobile link.
+            if (request.body is ImageUploadBody || request.url.encodedPath.endsWith("/images/fetch")) {
+                call.timeout().clearTimeout()
+            }
+            val response = call.execute()
+            if (response.code != 429 || retries >= 3) return response
+            val seconds = response.header("Retry-After")?.toLongOrNull() ?: 2L
+            response.close()
+            kotlinx.coroutines.delay(seconds.coerceIn(2L, 60L) * 1000L + 100L)
+            retries++
+        }
+    }
+
+    private suspend fun sendUploadBatch(
         apiBaseUrl: String,
         apiKey: String,
         diaries: List<DiarySyncItem>,
@@ -1508,7 +1513,7 @@ class SettingsViewModel(
                 .post(json.toRequestBody("application/json".toMediaType()))
                 .build()
 
-        return httpClient.newCall(request).execute().use { response ->
+        return executeSync { request }.use { response ->
             val body = response.body?.string() ?: ""
             val parsed =
                 runCatching { gson.fromJson(body, SyncUploadResponse::class.java) }.getOrNull()

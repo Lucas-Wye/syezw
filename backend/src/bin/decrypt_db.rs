@@ -1,5 +1,6 @@
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use futures_util::TryStreamExt;
 use md5::{Digest as Md5Digest, Md5};
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use serde::Deserialize;
@@ -9,6 +10,7 @@ use sqlx::{Row, SqlitePool};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -208,6 +210,37 @@ fn image_extension(file_name: &str) -> &str {
         .unwrap_or("bin")
 }
 
+async fn export_image(source: &SqlitePool, hash: &str, temp: &Path, key: &[u8; 16]) -> Result<()> {
+    let key = LessSafeKey::new(
+        UnboundKey::new(&aead::AES_128_GCM, key).map_err(|_| anyhow::anyhow!("invalid key"))?,
+    );
+    let mut output = fs::File::create(temp)?;
+    let mut digest = Sha256::new();
+    let mut frames = sqlx::query_scalar::<_, Vec<u8>>(
+        "SELECT frame FROM diary_image_parts WHERE hash=? ORDER BY position",
+    )
+    .bind(hash)
+    .fetch(source);
+    while let Some(mut frame) = frames.try_next().await? {
+        if frame.len() <= 108 || &frame[..64] != hash.as_bytes() {
+            bail!("invalid image frame");
+        }
+        let (header, data) = frame.split_at_mut(80);
+        let (iv, encrypted) = data.split_at_mut(12);
+        let nonce =
+            Nonce::try_assume_unique_for_key(iv).map_err(|_| anyhow::anyhow!("invalid IV"))?;
+        let plain = key
+            .open_in_place(nonce, Aad::from(header), encrypted)
+            .map_err(|_| anyhow::anyhow!("image authentication failed"))?;
+        digest.update(&plain);
+        output.write_all(plain)?;
+    }
+    if format!("{:x}", digest.finalize()) != hash {
+        bail!("image hash mismatch");
+    }
+    Ok(())
+}
+
 async fn decrypt_images(
     source: &SqlitePool,
     output: &SqlitePool,
@@ -229,25 +262,14 @@ async fn decrypt_images(
         let image_path = if let Some(path) = path_by_hash.get(&hash) {
             path.clone()
         } else {
-            let row = sqlx::query("SELECT blob_iv, blob_data FROM diary_images WHERE hash = ?")
-                .bind(&hash)
-                .fetch_optional(source)
-                .await?
-                .with_context(|| format!("no image blob found for hash {hash}"))?;
-            let plain = decrypt(
-                &row.get::<String, _>("blob_iv"),
-                &row.get::<String, _>("blob_data"),
-                key,
-            )
-            .with_context(|| format!("decrypt image {file_name} (hash {hash})"))?;
-            use sha2::Digest;
-            let actual_hash = format!("{:x}", Sha256::digest(&plain));
-            if actual_hash != hash.to_ascii_lowercase() {
-                bail!("image hash mismatch for {file_name}: expected {hash}, got {actual_hash}");
+            let path = directory.join(format!("{}.{}", hash, image_extension(&file_name)));
+            let temp = path.with_extension("part");
+            let result = export_image(source, &hash, &temp, key).await;
+            if let Err(e) = result {
+                let _ = fs::remove_file(&temp);
+                return Err(e.context(format!("decrypt image {file_name}")));
             }
-            let safe_hash = hash.to_ascii_lowercase();
-            let path = directory.join(format!("{}.{}", safe_hash, image_extension(&file_name)));
-            fs::write(&path, plain).with_context(|| format!("write image {}", path.display()))?;
+            fs::rename(&temp, &path)?;
             let path = path.canonicalize()?.to_string_lossy().into_owned();
             sqlx::query("INSERT INTO diary_images (hash, path) VALUES (?, ?)")
                 .bind(&hash)

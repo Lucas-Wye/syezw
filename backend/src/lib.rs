@@ -1,15 +1,17 @@
 use actix_web::{web, HttpRequest, HttpResponse, Responder};
 use sqlx::{Row, SqlitePool};
 
+mod parts;
+pub use parts::{image_fetch, image_upload};
 pub mod db;
 pub mod models;
 
 use db::EnvConfig;
 use log::{info, warn};
 use models::{
-    DiaryImageRefItem, DiaryImageSyncItem, DiarySyncItem, EncryptedBlob, ImageFetchRequest,
-    ImageFetchResponse, ImageHashListResponse, ImageRefsResponse, ImageRefsUpsertRequest,
-    ImageUploadRequest, PeriodMeta, PeriodSyncItem, ProductSyncItem, SyncCounts,
+    DiarySyncItem, EncryptedBlob,
+    ImageRefsUpsertRequest,
+    PeriodMeta, PeriodSyncItem, ProductSyncItem, SyncCounts,
     SyncDownloadEnvelope, SyncDownloadRequest, SyncDownloadResponse, SyncMeta, SyncMetaResponse,
     SyncUploadRequest, SyncUploadResponse, TodoSyncItem,
 };
@@ -133,23 +135,8 @@ pub async fn sync_upload(
         }
     }
 
-    for item in &payload.images {
-        if let Err(e) = upsert_image(&mut tx, item).await {
-            warn!("sync_upload: image upsert failed: {}", e);
-            return Ok(
-                HttpResponse::InternalServerError().json(SyncUploadResponse {
-                    ok: false,
-                    message: format!("image upsert failed: {}", e),
-                    counts: SyncCounts {
-                        diaries: 0,
-                        todos: 0,
-                        periods: 0,
-                        images: 0,
-                        products: 0,
-                    },
-                }),
-            );
-        }
+    if !payload.images.is_empty() {
+        return Ok(HttpResponse::BadRequest().body("use /images/upload"));
     }
 
     for item in &payload.products {
@@ -460,41 +447,6 @@ pub async fn sync_download(
     }))
 }
 
-pub async fn image_fetch(
-    state: web::Data<AppState>,
-    req: HttpRequest,
-    payload: web::Json<ImageFetchRequest>,
-) -> actix_web::Result<impl Responder> {
-    if let Some(resp) = check_api_key(&req, &state) {
-        return Ok(resp);
-    }
-    let row = sqlx::query(
-        r#"
-        SELECT r.file_name, r.diary_uuid, r.updated_at, r.hash, i.blob_iv, i.blob_data
-        FROM diary_image_refs r
-        JOIN diary_images i ON i.hash = r.hash
-        WHERE r.diary_uuid = ? AND r.file_name = ?
-        "#,
-    )
-    .bind(&payload.diary_uuid)
-    .bind(&payload.file_name)
-    .fetch_one(&state.pool)
-    .await
-    .map_err(actix_web::error::ErrorNotFound)?;
-
-    let response = ImageFetchResponse {
-        file_name: row.get("file_name"),
-        diary_uuid: row.get("diary_uuid"),
-        hash: row.get("hash"),
-        updated_at: row.get("updated_at"),
-        blob: EncryptedBlob {
-            iv: row.get("blob_iv"),
-            data: row.get("blob_data"),
-        },
-    };
-    Ok(HttpResponse::Ok().json(response))
-}
-
 pub async fn image_hashes(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -502,7 +454,7 @@ pub async fn image_hashes(
     if let Some(resp) = check_api_key(&req, &state) {
         return Ok(resp);
     }
-    let rows = match sqlx::query("SELECT hash FROM diary_images")
+    let rows = match sqlx::query("SELECT hash, received FROM diary_images")
         .fetch_all(&state.pool)
         .await
     {
@@ -512,9 +464,9 @@ pub async fn image_hashes(
             return Ok(HttpResponse::InternalServerError().finish());
         }
     };
-    let hashes: Vec<String> = rows.into_iter().map(|row| row.get("hash")).collect();
-    info!("image_hashes success: {} hashes", hashes.len());
-    Ok(HttpResponse::Ok().json(ImageHashListResponse { hashes }))
+    let offsets: std::collections::HashMap<String, i64> = rows.into_iter()
+        .map(|r| (r.get("hash"), r.get("received"))).collect();
+    Ok(HttpResponse::Ok().json(serde_json::json!({"offsets": offsets})))
 }
 
 pub async fn image_refs(
@@ -526,8 +478,8 @@ pub async fn image_refs(
     }
     let rows = match sqlx::query(
         r#"
-        SELECT diary_uuid, file_name, hash, updated_at
-        FROM diary_image_refs
+        SELECT diary_uuid, file_name, r.hash, updated_at, i.size
+        FROM diary_image_refs r JOIN diary_images i ON r.hash=i.hash AND i.received=i.size
         "#,
     )
     .fetch_all(&state.pool)
@@ -540,66 +492,12 @@ pub async fn image_refs(
         }
     };
 
-    let refs: Vec<DiaryImageRefItem> = rows
-        .into_iter()
-        .map(|row| DiaryImageRefItem {
-            diary_uuid: row.get("diary_uuid"),
-            file_name: row.get("file_name"),
-            hash: row.get("hash"),
-            updated_at: row.get("updated_at"),
-        })
-        .collect();
-
-    info!("image_refs success: {} refs", refs.len());
-    Ok(HttpResponse::Ok().json(ImageRefsResponse { refs }))
-}
-
-pub async fn image_upload(
-    state: web::Data<AppState>,
-    req: HttpRequest,
-    payload: web::Json<ImageUploadRequest>,
-) -> actix_web::Result<impl Responder> {
-    if let Some(resp) = check_api_key(&req, &state) {
-        return Ok(resp);
-    }
-    let mut tx = match state.pool.begin().await {
-        Ok(tx) => tx,
-        Err(e) => {
-            warn!("image_upload: failed to begin transaction: {}", e);
-            return Ok(HttpResponse::InternalServerError().finish());
-        }
-    };
-    let mut success = 0usize;
-    for item in &payload.images {
-        if let Err(e) = sqlx::query(
-            r#"
-            INSERT INTO diary_images (hash, blob_iv, blob_data, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT (hash) DO UPDATE SET
-                blob_iv = EXCLUDED.blob_iv,
-                blob_data = EXCLUDED.blob_data,
-                updated_at = EXCLUDED.updated_at
-            "#,
-        )
-        .bind(&item.hash)
-        .bind(&item.blob.iv)
-        .bind(&item.blob.data)
-        .bind(item.updated_at)
-        .execute(&mut *tx)
-        .await
-        {
-            warn!("image_upload: upsert failed: {}", e);
-            return Ok(HttpResponse::InternalServerError().finish());
-        }
-        success += 1;
-    }
-    if let Err(e) = tx.commit().await {
-        warn!("image_upload: commit failed: {}", e);
-        return Ok(HttpResponse::InternalServerError().finish());
-    }
-
-    info!("image_upload success: {} images", success);
-    Ok(HttpResponse::Ok().finish())
+    let refs: Vec<_> = rows.into_iter().map(|r| serde_json::json!({
+        "diaryUuid":r.get::<String,_>("diary_uuid"), "fileName":r.get::<String,_>("file_name"),
+        "hash":r.get::<String,_>("hash"), "updatedAt":r.get::<i64,_>("updated_at"),
+        "size":r.get::<i64,_>("size")
+    })).collect();
+    Ok(HttpResponse::Ok().json(serde_json::json!({"refs":refs})))
 }
 
 pub async fn image_refs_upsert(
@@ -619,6 +517,11 @@ pub async fn image_refs_upsert(
     };
     let mut success = 0usize;
     for item in &payload.refs {
+        if sqlx::query("SELECT 1 FROM diary_images WHERE hash=? AND received=size")
+            .bind(&item.hash).fetch_optional(&mut *tx).await
+            .map_err(actix_web::error::ErrorInternalServerError)?.is_none() {
+            return Ok(HttpResponse::Conflict().body("incomplete image"));
+        }
         if let Err(e) = sqlx::query(
             r#"
             INSERT INTO diary_image_refs (diary_uuid, file_name, hash, updated_at)
@@ -838,46 +741,5 @@ async fn upsert_product(
     .bind(&item.id).bind(&item.name).bind(item.timestamp).bind(item.updated_at)
     .bind(item.discount).bind(&item.notes)
     .bind(&item.payload.iv).bind(&item.payload.data).execute(&mut **tx).await?;
-    Ok(())
-}
-
-async fn upsert_image(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    item: &DiaryImageSyncItem,
-) -> Result<(), sqlx::Error> {
-    // Store image blob once per hash.
-    sqlx::query(
-        r#"
-        INSERT INTO diary_images (hash, blob_iv, blob_data, updated_at)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT (hash) DO UPDATE SET
-            blob_iv = EXCLUDED.blob_iv,
-            blob_data = EXCLUDED.blob_data,
-            updated_at = EXCLUDED.updated_at
-        "#,
-    )
-    .bind(&item.hash)
-    .bind(&item.blob.iv)
-    .bind(&item.blob.data)
-    .bind(item.updated_at)
-    .execute(&mut **tx)
-    .await?;
-
-    // Track diary reference.
-    sqlx::query(
-        r#"
-        INSERT INTO diary_image_refs (diary_uuid, file_name, hash, updated_at)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT (diary_uuid, file_name) DO UPDATE SET
-            hash = EXCLUDED.hash,
-            updated_at = EXCLUDED.updated_at
-        "#,
-    )
-    .bind(&item.diary_uuid)
-    .bind(&item.file_name)
-    .bind(&item.hash)
-    .bind(item.updated_at)
-    .execute(&mut **tx)
-    .await?;
     Ok(())
 }

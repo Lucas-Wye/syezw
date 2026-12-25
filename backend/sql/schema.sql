@@ -39,9 +39,15 @@ CREATE TABLE IF NOT EXISTS product_sync (
 
 CREATE TABLE IF NOT EXISTS diary_images (
     hash TEXT PRIMARY KEY,
-    blob_iv TEXT NOT NULL,
-    blob_data TEXT NOT NULL,
-    updated_at BIGINT NOT NULL
+    size INTEGER NOT NULL CHECK(size > 0),
+    received INTEGER NOT NULL CHECK(received BETWEEN 0 AND size)
+);
+
+CREATE TABLE IF NOT EXISTS diary_image_parts (
+    hash TEXT NOT NULL REFERENCES diary_images(hash) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    frame BLOB NOT NULL,
+    PRIMARY KEY(hash, position)
 );
 
 CREATE TABLE IF NOT EXISTS diary_image_refs (

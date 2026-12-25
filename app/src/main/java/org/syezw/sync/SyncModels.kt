@@ -77,6 +77,7 @@ data class DiaryImageRefItem(
     val fileName: String,
     val hash: String,
     val updatedAt: Long,
+    val size: Long,
 )
 
 data class SyncUploadRequest(
@@ -118,29 +119,12 @@ data class PeriodMeta(
     val updatedAt: Long,
 )
 
-data class ImageFetchRequest(
-    val diaryUuid: String,
-    val fileName: String,
-)
-
-data class ImageFetchResponse(
-    val fileName: String,
-    val diaryUuid: String,
-    val hash: String,
-    val updatedAt: Long,
-    val blob: EncryptedBlob,
-)
-
 data class ImageHashListResponse(
-    val hashes: List<String>,
+    val offsets: Map<String, Long>,
 )
 
 data class ImageRefsResponse(
     val refs: List<DiaryImageRefItem>,
-)
-
-data class ImageUploadRequest(
-    val images: List<DiaryImageSyncItem>,
 )
 
 data class ImageRefsUpsertRequest(

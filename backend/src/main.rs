@@ -47,7 +47,7 @@ async fn main() -> std::io::Result<()> {
         .expect("failed to build governor config");
 
     HttpServer::new(move || {
-        let json_cfg = web::JsonConfig::default().limit(50 * 1024 * 1024); // 50 MB limit for image uploads
+        let json_cfg = web::JsonConfig::default().limit(50 * 1024 * 1024); // JSON records only. Binary image batches have a separate limit.
         App::new()
             .wrap(Logger::default())
             .wrap(Governor::new(&governor_conf))

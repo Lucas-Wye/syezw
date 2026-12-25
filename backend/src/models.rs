@@ -127,16 +127,6 @@ pub struct PeriodMeta {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ImageHashListResponse {
-    pub hashes: Vec<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ImageRefsResponse {
-    pub refs: Vec<DiaryImageRefItem>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct DiaryImageRefItem {
     pub diary_uuid: String,
@@ -146,30 +136,8 @@ pub struct DiaryImageRefItem {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ImageUploadRequest {
-    pub images: Vec<DiaryImageSyncItem>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ImageRefsUpsertRequest {
     pub refs: Vec<DiaryImageRefItem>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct ImageFetchRequest {
-    pub diary_uuid: String,
-    pub file_name: String,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct ImageFetchResponse {
-    pub file_name: String,
-    pub diary_uuid: String,
-    pub hash: String,
-    pub updated_at: i64,
-    pub blob: EncryptedBlob,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
