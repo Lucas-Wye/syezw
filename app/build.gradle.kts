@@ -14,8 +14,8 @@ android {
         applicationId = "org.syezw"
         minSdk = 34
         targetSdk = 35
-        versionCode = 11
-        versionName = "1.1.4c"
+        versionCode = 12
+        versionName = "1.1.4d"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

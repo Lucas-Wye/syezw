@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -26,7 +27,7 @@ import java.io.InputStreamReader
 import java.lang.reflect.Type
 
 data class TodoUiState(
-    val tasks: List<TodoTask> = emptyList(),
+    val selectedAuthor: String? = SettingsManager.DEFAULT_AUTHOR_VALUE,
     val selectedTask: TodoTask? = null,
     val currentName: String = "",
     val currentAuthor: String = SettingsManager.DEFAULT_AUTHOR_VALUE,
@@ -35,7 +36,24 @@ data class TodoUiState(
     val currentCompletedAt: Long? = null,
     val allTasks: List<TodoTask> = emptyList(), // 保存所有未筛选的任务
     val searchQuery: String = "", // 搜索查询文本
-)
+) {
+    val tasks: List<TodoTask> by lazy {
+        allTasks.filter { task ->
+            (selectedAuthor == null || task.author == selectedAuthor) &&
+                (searchQuery.isBlank() || task.name.contains(searchQuery, ignoreCase = true))
+        }
+    }
+
+    fun withTasks(
+        tasks: List<TodoTask>,
+        author: String,
+    ): TodoUiState =
+        copy(
+            allTasks = tasks,
+            currentAuthor = author,
+            selectedAuthor = if (author != currentAuthor) author else selectedAuthor,
+        )
+}
 
 internal fun sortTodoTasks(tasks: List<TodoTask>): List<TodoTask> {
     return tasks.sortedWith(
@@ -55,50 +73,21 @@ class TodoViewModel(
     private val gson = Gson()
 
     init {
-        loadAllTasks()
         viewModelScope.launch {
-            val author = settingsManager.defaultAuthorFlow.first()
-            _uiState.update { it.copy(currentAuthor = author) }
-        }
-    }
-
-    private fun loadAllTasks() {
-        viewModelScope.launch {
-            todoTaskDao.getAll().collect { tasks -> // Using getAll() from your Dao
-                val sortedTasks = sortTodoTasks(tasks)
-
-                _uiState.update { currentState ->
-                    val filteredTasks = applySearch(sortedTasks, currentState.searchQuery)
-                    currentState.copy(
-                        tasks = filteredTasks,
-                        allTasks = sortedTasks,
-                    )
-                }
+            combine(todoTaskDao.getAll(), settingsManager.defaultAuthorFlow) { tasks, author ->
+                sortTodoTasks(tasks) to author
+            }.collect { (tasks, author) ->
+                _uiState.update { it.withTasks(tasks, author) }
             }
         }
     }
 
-    private fun applySearch(
-        tasks: List<TodoTask>,
-        searchQuery: String,
-    ): List<TodoTask> {
-        if (searchQuery.isBlank()) {
-            return tasks
-        }
-        val query = searchQuery.lowercase()
-        return tasks.filter { task ->
-            task.name.lowercase().contains(query)
-        }
+    fun setFilterAuthor(author: String?) {
+        _uiState.update { it.copy(selectedAuthor = author) }
     }
 
     fun setSearchQuery(query: String) {
-        _uiState.update { currentState ->
-            val filteredTasks = applySearch(currentState.allTasks, query)
-            currentState.copy(
-                searchQuery = query,
-                tasks = filteredTasks,
-            )
-        }
+        _uiState.update { it.copy(searchQuery = query) }
     }
 
     // --- EXPORT FUNCTION ---
@@ -310,20 +299,15 @@ class TodoViewModel(
     // You might not need to update currentIsCompleted or currentCreatedAt directly from dialog
     // as completion is usually a toggle and createdAt is fixed.
 
-    fun clearInputFields() { // Reset for new task entry
-        viewModelScope.launch { // Launch a coroutine
-            _uiState.update {
-                val currentDefaultAuthor =
-                    settingsManager.defaultAuthorFlow.first() // Call suspend function
-                it.copy(
-                    selectedTask = null,
-                    currentName = "",
-                    currentAuthor = currentDefaultAuthor, // Use the fetched author
-                    currentIsCompleted = false,
-                    currentCreatedAt = System.currentTimeMillis(),
-                    currentCompletedAt = null,
-                )
-            }
+    fun clearInputFields() {
+        _uiState.update {
+            it.copy(
+                selectedTask = null,
+                currentName = "",
+                currentIsCompleted = false,
+                currentCreatedAt = System.currentTimeMillis(),
+                currentCompletedAt = null,
+            )
         }
     }
 }

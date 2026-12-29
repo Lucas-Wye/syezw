@@ -5,6 +5,7 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,6 +29,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
@@ -124,11 +127,47 @@ fun TODOScreen(
         Column(
             modifier = Modifier.padding(paddingValues).fillMaxSize().padding(16.dp),
         ) {
-            Text(
-                text = "总共有 ${uiState.allTasks.size} 个任务，记得做啊！",
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.primary,
-            )
+            var expanded by remember { mutableStateOf(false) }
+            val authors =
+                remember(uiState.allTasks, uiState.currentAuthor) {
+                    (listOf(uiState.currentAuthor) + uiState.allTasks.map { it.author }).distinct()
+                }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "共 ${uiState.tasks.size} 个任务，记得做啊！",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Spacer(Modifier.weight(1f))
+                Box {
+                    TextButton(onClick = { expanded = true }) {
+                        Text("作者：${uiState.selectedAuthor ?: "全部作者"}")
+                        Icon(Icons.Default.KeyboardArrowDown, contentDescription = "筛选作者")
+                    }
+                    DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                        (listOf(null) + authors).forEach { author ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        when (author) {
+                                            null -> "全部作者"
+                                            uiState.currentAuthor -> "$author（当前）"
+                                            else -> author
+                                        },
+                                    )
+                                },
+                                onClick = {
+                                    viewModel.setFilterAuthor(author)
+                                    expanded = false
+                                },
+                            )
+                        }
+                    }
+                }
+            }
             OutlinedTextField(
                 value = uiState.searchQuery,
                 onValueChange = { viewModel.setSearchQuery(it) },
@@ -155,7 +194,7 @@ fun TODOScreen(
                             if (uiState.searchQuery.isNotEmpty()) {
                                 "没有符合搜索条件的任务"
                             } else {
-                                "No tasks yet. Tap the '+' button to add one!"
+                                "当前筛选条件下暂无任务"
                             },
                             style = MaterialTheme.typography.bodyLarge,
                             modifier =
